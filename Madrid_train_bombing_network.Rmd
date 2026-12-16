@@ -1,0 +1,680 @@
+---
+title: "Madrid train bombing network"
+subtitle: "Cohesive groups with k-connected components, and resilience under node removal"
+author: "Network Science Assessment"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    code_folding: show
+    self_contained: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  fig.align = "center", fig.width = 10, fig.height = 7, dpi = 110
+)
+```
+
+Jose A. Rodriguez of the University of Barcelona reconstructed the network of
+the people involved in the 11 March 2004 Madrid commuter-train bombings from
+press accounts in *El País* and *El Mundo*. The network includes suspects and
+their relatives. Four kinds of tie were recorded:
+
+* trust and friendship (contact, kinship, links in the telephone centre);
+* ties to Al Qaeda and to Osama Bin Laden;
+* co-participation in training camps or wars;
+* co-participation in previous attacks (11 September, Casablanca).
+
+They are added together into a **strength of connection from 1 to 4**.
+
+**Data challenges**
+
+1. Use k-connected components to find the cohesive groups of terrorists, and
+   highlight them in the graph.
+2. Apply different node-removal strategies to stress the resilience of the
+   network.
+
+The methods come from the course lessons on **connected components** (giant
+component, k-components, cohesive blocks and percolation) and on **network
+models** (random and preferential-attachment graphs, used here as baselines).
+
+# Data
+
+```{r libraries}
+library(igraph)
+library(readr)
+library(dplyr)
+library(knitr)
+```
+
+```{r read-data}
+terrorists <- read_csv("names.csv")   # one column: name
+ties       <- read_csv("edges.csv")   # from, to, weight (1-4)
+
+terrorists <- mutate(terrorists, id = 1:nrow(terrorists)) %>% select(id, everything())
+
+# undirected weighted graph; the ids in edges.csv refer to rows of names.csv
+g <- graph_from_data_frame(ties, directed = FALSE,
+                           vertices = tibble(id = terrorists$id))
+V(g)$name <- terrorists$name
+
+# the tie list should not contain repeated pairs; merge them if it does
+if (any_multiple(g)) {
+  g <- simplify(g, edge.attr.comb = list(weight = "max", "ignore"))
+}
+
+g
+table(`Tie strength` = E(g)$weight)
+```
+
+The network has **`r vcount(g)` people** and **`r ecount(g)` ties**.
+
+---
+
+# Challenge 1: Cohesive groups with k-connected components
+
+## Connected components and the giant component
+
+A **connected component** is a maximal set of nodes in which every pair is
+joined by a path. Components partition the nodes.
+
+```{r components}
+is_connected(g)
+
+comp <- components(g)
+comp$csize
+
+giant_nodes <- which(comp$membership == which.max(comp$csize))
+isolated    <- V(g)$name[comp$csize[comp$membership] == 1]
+```
+
+The network is not connected. It has **`r comp$no` components**: a **giant
+component of `r max(comp$csize)` people** and `r length(isolated)` isolated
+people with no recorded ties
+(`r paste(isolated, collapse = ", ")`). Everything that follows concerns the
+giant component, since the isolated people are cohesive with no one.
+
+## Connectivity of the network
+
+The **connectivity** of two nodes is the number of node-independent paths
+between them. Equivalently, it is the size of the smallest set of nodes whose
+removal disconnects them. The connectivity (or **cohesion**) of a graph is the
+minimum connectivity over all pairs.
+
+```{r connectivity}
+g_giant <- induced_subgraph(g, giant_nodes)
+vertex_connectivity(g_giant)
+```
+
+The giant component has connectivity
+**`r vertex_connectivity(g_giant)`**: removing a single, well-chosen person is
+enough to split it. The nodes whose removal disconnects the network are the
+**articulation points** (cut vertices):
+
+```{r articulation}
+cut_nodes <- articulation_points(g)
+tibble(Person = V(g)$name[cut_nodes],
+       Degree = degree(g)[cut_nodes]) %>%
+  arrange(desc(Degree)) %>%
+  kable(caption = "Articulation points: removing any one of them disconnects the network")
+```
+
+## Bicomponents
+
+A **bicomponent** (2-component) is a maximal set of nodes joined by at least
+two node-independent paths, so it stays connected if any single node is
+removed. As the lesson notes, igraph also counts a single edge (two nodes) as
+a biconnected component.
+
+```{r bicomponents}
+bc  <- biconnected_components(g)
+bcn <- bc$components
+size_bc <- sapply(bcn, length)
+
+bc$no
+sort(size_bc, decreasing = TRUE)
+```
+
+There are **`r bc$no`** biconnected components, but only
+**`r sum(size_bc > 2)`** have more than two nodes. The largest has
+**`r max(size_bc)` people**. The remaining ones are single ties that hang
+off the rest of the network through an articulation point.
+
+## k-components: the cohesive block hierarchy
+
+A **k-component** is a maximal set of nodes in which every pair is joined by
+at least $k$ node-independent paths. Two properties from the lesson matter
+here:
+
+* for $k \ge 2$, k-components are **nested** inside $(k-1)$-components;
+* for $k \ge 2$, they **can overlap**, so they do not partition the nodes.
+
+`cohesive_blocks()` computes the whole nested hierarchy (Moody and White's
+cohesive blocking). It is computationally heavy in general, but fast on a
+network of this size.
+
+```{r cohesive-blocks}
+b <- cohesive_blocks(g)
+print(b)
+```
+
+```{r cohesive-hierarchy, fig.height = 6}
+plot_hierarchy(b, vertex.size = 22, vertex.label.cex = 0.8)
+```
+
+Each node of the hierarchy is a block, labelled `B-i`, with its cohesion
+$k$ (`c`) and its number of members (`n`). The table lists the blocks with
+their members:
+
+```{r block-table}
+bn       <- blocks(b)
+coh      <- cohesion(b)
+parent   <- parent(b)
+
+block_tab <- tibble(
+  Block    = paste0("B-", seq_along(bn)),
+  Cohesion = coh,
+  Size     = sapply(bn, length),
+  Parent   = ifelse(parent == 0, "-", paste0("B-", parent)),
+  Members  = sapply(bn, function(v)
+               if (length(v) > 30) paste(length(v), "people") else
+               paste(V(g)$name[v], collapse = ", "))
+)
+kable(block_tab, caption = "Cohesive blocks (k-components) of the network")
+```
+
+## The most cohesive groups
+
+The blocks with the highest cohesion are the tightest groups in the network.
+All blocks with cohesion of at least 5 are listed here:
+
+```{r top-blocks}
+top <- which(coh >= 5 & sapply(bn, length) < vcount(g_giant))
+top <- top[order(-coh[top], -sapply(bn[top], length))]
+
+tibble(Block = paste0("B-", top), Cohesion = coh[top],
+       Size = sapply(bn[top], length),
+       Is_clique = sapply(top, function(i) {
+         h <- induced_subgraph(g, bn[[i]])
+         ecount(h) == choose(vcount(h), 2)
+       }),
+       Members = sapply(bn[top], function(v) paste(V(g)$name[v], collapse = ", "))) %>%
+  kable(caption = "The most cohesive groups (cohesion of 5 or more)")
+```
+
+```{r overlap}
+# do the most cohesive blocks overlap? (k-components may overlap for k >= 2)
+leaf <- top[coh[top] >= 8]
+ov <- outer(seq_along(leaf), seq_along(leaf), Vectorize(function(i, j)
+  length(intersect(bn[[leaf[i]]], bn[[leaf[j]]]))))
+dimnames(ov) <- list(paste0("B-", leaf), paste0("B-", leaf))
+ov
+
+core_people <- V(g)$name[Reduce(intersect, bn[leaf])]
+core_people
+```
+
+```{r interpret-blocks, echo = FALSE}
+n_k  <- sapply(bn[leaf], length)
+k_k  <- coh[leaf]
+```
+
+**Reading the hierarchy.**
+
+* **The core.** At the top of the hierarchy are `r length(leaf)` very
+  cohesive groups, with cohesion `r paste(k_k, collapse = ", ")` and sizes
+  `r paste(n_k, collapse = ", ")`. A block of $n$ people with cohesion
+  $n - 1$ is a **clique**: everyone is directly tied to everyone else. Two of
+  the groups are complete cliques of 11.
+* **Two cells meeting in the middle.** One clique holds Vinay Kholy, Suresh
+  Kumar, Basel Ghayoun, Fakhet, the Ahmidan brothers, Zbakh, Naima Oulad
+  Akcha and Said Berrak: the group around the telephone-centre contacts and
+  the people who carried out the attack. The other holds Mohamed Atta,
+  Ramzi Binalshibh, Said Bahaji, Shakur, Barakat and Azizi: the group with
+  ties to Al Qaeda and the 11 September attacks.
+* **The brokers.** The blocks **overlap**, exactly as the lesson says
+  k-components can. The people in *all* of the most cohesive groups are
+  **`r paste(core_people, collapse = " and ")`**. They sit at the junction
+  of every tight cell, which makes them the structural centre of the network.
+* **The Spanish group.** A separate 5-connected block of 7 (Jose Emilio
+  Suarez, Antonio Toro, Emilio Llamo, Ivan Granados, El Gitanillo and
+  others) is internally very cohesive. It attaches to the rest only through
+  a couple of shared members, so it is a self-contained unit.
+
+## Highlighting the cohesive groups in the graph
+
+The first plot shows the most cohesive groups as shaded, overlapping regions.
+The second gives each person the **highest cohesion of any block they belong
+to**. This is a per-person "cohesion level" that shows how deeply each person
+is embedded.
+
+```{r plot-groups, fig.width = 13, fig.height = 11}
+set.seed(42)
+coords <- layout_with_fr(g)
+
+groups_show <- c(leaf, top[coh[top] == 5])          # cliques/core + Spanish block
+group_cols  <- c("#E41A1C", "#377EB8", "#4DAF4A", "#984EA3", "#FF7F00", "#A65628")
+mark_cols   <- adjustcolor(group_cols[seq_along(groups_show)], alpha.f = 0.18)
+border_cols <- group_cols[seq_along(groups_show)]
+
+in_any <- unique(unlist(bn[groups_show]))
+V(g)$color <- "white"
+V(g)$color[in_any] <- "grey30"
+V(g)$color[V(g)$name %in% core_people] <- "gold"
+
+par(mar = c(0, 0, 3, 0))
+plot(g, layout = coords,
+     mark.groups = bn[groups_show], mark.col = mark_cols, mark.border = border_cols,
+     mark.expand = 12,
+     vertex.size = 4, vertex.label = V(g)$name, vertex.label.cex = 0.6,
+     vertex.label.color = "black", vertex.label.dist = 0.7,
+     edge.color = adjustcolor("grey50", 0.5), edge.width = E(g)$weight,
+     main = "Most cohesive groups (k-components) in the Madrid network")
+legend("bottomleft",
+       legend = c(sprintf("B-%d: cohesion %d, %d people", groups_show,
+                          coh[groups_show], sapply(bn[groups_show], length)),
+                  "In all three tightest blocks (cohesion 8+)"),
+       fill = c(mark_cols, "gold"), border = c(border_cols, "black"),
+       bty = "n", cex = 0.85)
+```
+
+```{r plot-levels, fig.width = 13, fig.height = 11}
+# highest cohesion of any block each person belongs to
+level <- sapply(seq_len(vcount(g)), function(v)
+  max(coh[sapply(bn, function(bl) v %in% bl)]))
+V(g)$level <- level
+
+lv  <- sort(unique(level))
+pal <- colorRampPalette(c("#F7FBFF", "#6BAED6", "#08306B"))(length(lv))
+V(g)$color <- pal[match(level, lv)]
+
+par(mar = c(0, 0, 3, 0))
+plot(g, layout = coords,
+     vertex.size = 3 + level * 0.7, vertex.label = V(g)$name,
+     vertex.label.cex = 0.6, vertex.label.color = "black", vertex.label.dist = 0.7,
+     edge.color = adjustcolor("grey50", 0.5), edge.width = E(g)$weight,
+     main = "Cohesion level: the highest k of any k-component a person belongs to")
+legend("bottomleft", legend = paste("k =", lv), fill = pal, bty = "n",
+       title = "Cohesion level", cex = 0.85)
+```
+
+```{r level-table}
+tibble(Person = V(g)$name, Cohesion_Level = level, Degree = degree(g)) %>%
+  arrange(desc(Cohesion_Level), desc(Degree)) %>%
+  slice_head(n = 15) %>%
+  kable(caption = "People embedded most deeply in cohesive groups")
+```
+
+Following the lesson, here is the most cohesive block plotted on its own:
+
+```{r most-cohesive-graph, fig.width = 8, fig.height = 7}
+bg <- graphs_from_cohesive_blocks(b, g)
+h  <- bg[[which.max(coh)]]
+par(mar = c(0, 0, 3, 0))
+plot(h, vertex.size = 8, vertex.color = "#E41A1C", vertex.label.cex = 0.75,
+     vertex.label.color = "black", vertex.label.dist = 1.6,
+     main = sprintf("Most cohesive block: cohesion %d, %d people",
+                    max(coh), vcount(h)))
+```
+
+---
+
+# Challenge 2: Resilience under node removal
+
+## The percolation process
+
+**Percolation** removes nodes, together with their edges, and watches what
+happens to the network. As in the lesson, resilience is measured by the
+**size of the giant component** after each removal. For a covert network the
+question is practical: which arrests would break the network apart fastest?
+
+This is the lesson's `percolate()` function, unchanged. It sorts the nodes by
+a score vector `d`, removes the top-scoring nodes one by one, and records the
+size of the giant component after each removal.
+
+```{r percolate}
+# percolation removes nodes from a graph and computes
+# the size of the giant connected component
+# INPUT
+# g: graph to percolate
+# size: number of nodes to remove
+# d: removal vector
+# OUTPUT
+# giant: a vector with sizes of giant components when nodes are removed
+percolate = function(g, size, d) {
+
+  giant = vector()
+
+  # initial size of giant component
+  c = components(g)
+  giant[1] = max(c$csize)
+
+  # find vital nodes
+  names(d) = 1:length(d)
+  d = sort(d, decreasing=TRUE)
+  vital = as.integer(names(d[1:size]))
+
+  # compoute size of giant component after incremental removal
+  for (i in 1:size) {
+    c = components(delete_vertices(g, vital[1:i]))
+    giant[i+1] = max(c$csize)
+  }
+
+  return(giant)
+
+}
+```
+
+> **A note on the random strategy.** In the lesson, the random strategy calls
+> `percolate(g, size, d = sample(V(g), size))`. But `percolate()` reads `d`
+> as **one score per node**, and `sample(V(g), size)` returns only `size`
+> values. The function then removes nodes `1, ..., size` every time, just in
+> a shuffled order, so the curve is not random at all. Here every node gets
+> a random score instead, `d = runif(vcount(g))`, and the curve is averaged
+> over many runs so the result does not depend on one lucky draw.
+
+## Removal strategies
+
+Strategies that target the most central people model **attacks** (targeted
+arrests). The random strategy models **failures**. Following the lesson, the
+scores are computed **once**, on the intact network.
+
+* **Random:** a random order, averaged over 200 runs.
+* **Degree:** number of ties.
+* **Strength:** weighted degree, the sum of tie strengths.
+* **PageRank:** importance inherited from important neighbours.
+* **Betweenness:** how often a person lies on shortest paths between others.
+* **Closeness:** how close a person is to everyone else.
+
+Betweenness and closeness are computed without weights. igraph reads weights
+as *distances* in these measures, while here a higher weight means a
+*stronger* tie, so using them would get the meaning backwards.
+
+Two **adaptive** attacks are added as an extension. They recompute degree or
+betweenness after every removal, as an investigator would after each arrest.
+
+```{r strategies}
+size <- floor(vcount(g) / 2)   # remove up to half of the network, as in the lesson
+
+set.seed(1)
+rand_runs <- replicate(200, percolate(g, size, d = runif(vcount(g))))
+rand      <- rowMeans(rand_runs)
+rand_lo   <- apply(rand_runs, 1, quantile, 0.05)
+rand_hi   <- apply(rand_runs, 1, quantile, 0.95)
+
+deg <- percolate(g, size, d = degree(g))
+str <- percolate(g, size, d = strength(g, weights = E(g)$weight))
+pr  <- percolate(g, size, d = page_rank(g)$vector)
+bet <- percolate(g, size, d = betweenness(g, weights = NA))
+clo <- percolate(g, size, d = closeness(g, weights = NA))
+
+# adaptive attack: recompute the score on the damaged network after every removal
+percolate_adaptive <- function(g, size, score) {
+  giant <- max(components(g)$csize)
+  h <- g
+  removed <- character(0)
+  for (i in 1:size) {
+    s <- score(h)
+    victim <- V(h)$name[which.max(s)]
+    removed <- c(removed, victim)
+    h <- delete_vertices(h, victim)
+    giant[i + 1] <- max(components(h)$csize)
+  }
+  attr(giant, "removed") <- removed
+  giant
+}
+
+deg_ad <- percolate_adaptive(g, size, function(h) degree(h))
+bet_ad <- percolate_adaptive(g, size, function(h) betweenness(h, weights = NA))
+```
+
+```{r percolation-plot, fig.height = 7}
+curves <- list("Degree" = deg, "Strength" = str, "PageRank" = pr,
+               "Betweenness" = bet, "Closeness" = clo,
+               "Degree (adaptive)" = deg_ad, "Betweenness (adaptive)" = bet_ad,
+               "Random (mean of 200)" = rand)
+cols <- c("#000000", "#7F7F7F", "#E41A1C", "#4DAF4A", "#377EB8",
+          "#000000", "#4DAF4A", "#FF7F00")
+ltys <- c(1, 1, 1, 1, 1, 2, 2, 1)
+
+par(mar = c(4.5, 4.5, 3, 1))
+plot(0:size, deg, type = "n", ylim = c(0, max(deg)),
+     xlab = "Number of removed nodes", ylab = "Size of giant component",
+     main = "Resilience of the Madrid network under node removal")
+polygon(c(0:size, size:0), c(rand_lo, rev(rand_hi)),
+        col = adjustcolor("#FF7F00", 0.15), border = NA)
+for (i in seq_along(curves))
+  lines(0:size, curves[[i]], col = cols[i], lty = ltys[i], lwd = 2)
+lines(0:size, rep(vcount(g) / 2, size + 1), lty = 3)
+legend("topright", legend = names(curves), col = cols, lty = ltys, lwd = 2,
+       bty = "n", cex = 0.85)
+```
+
+The shaded band is the middle 90% of the random runs. The dotted line marks
+half the original network size, as in the lesson.
+
+## Comparing the strategies
+
+The curves are summarised with two numbers:
+
+* **Removals to halve the giant component:** the number of people that must
+  be removed before the giant component drops below half its original size.
+* **Robustness $R$:** the average relative size of the giant component over
+  the whole removal sequence,
+  $R = \frac{1}{s}\sum_{i=1}^{s} G(i) / G(0)$, where $G(i)$ is the giant
+  component after $i$ removals. Lower $R$ means a more damaging strategy.
+
+```{r strategy-summary}
+G0 <- max(components(g)$csize)
+summ <- tibble(
+  Strategy = names(curves),
+  Removals_to_halve = sapply(curves, function(x) {
+    k <- which(x < G0 / 2)[1] - 1; if (is.na(k)) NA else k }),
+  Giant_after_5   = sapply(curves, function(x) round(x[6], 1)),
+  Giant_after_10  = sapply(curves, function(x) round(x[11], 1)),
+  Robustness_R    = sapply(curves, function(x) round(mean(x[-1]) / G0, 3))
+) %>% arrange(Robustness_R)
+
+kable(summ, caption = sprintf("Damage done by each strategy (giant component starts at %d people)", G0))
+```
+
+```{r first-removed}
+first_k <- 6
+order_by <- function(d) V(g)$name[order(d, decreasing = TRUE)][1:first_k]
+tibble(
+  Step = 1:first_k,
+  Degree = order_by(degree(g)),
+  Betweenness = order_by(betweenness(g, weights = NA)),
+  `Betweenness (adaptive)` = attr(bet_ad, "removed")[1:first_k]
+) %>% kable(caption = "Who is removed first")
+```
+
+```{r best-strategy, echo = FALSE}
+best      <- summ$Strategy[1]
+best_R    <- summ$Robustness_R[1]
+fast      <- summ %>% filter(!is.na(Removals_to_halve)) %>% arrange(Removals_to_halve, Robustness_R) %>% slice(1)
+early     <- summ %>% arrange(Giant_after_5) %>% slice(1)
+rand_half <- summ$Removals_to_halve[summ$Strategy == "Random (mean of 200)"]
+rand_R    <- summ$Robustness_R[summ$Strategy == "Random (mean of 200)"]
+```
+
+* **Fastest to break the network:** **`r fast$Strategy`**. It halves the
+  giant component after only **`r fast$Removals_to_halve`** removals.
+  Random removal needs
+  **`r ifelse(is.na(rand_half), paste("more than", size), rand_half)`**.
+* **Most damage over the whole sequence:** **`r best`**, with the lowest
+  robustness ($R$ = `r best_R`, against `r rand_R` for random removal).
+* **Most damage in the first five removals:** **`r early$Strategy`**. The
+  giant component falls from `r G0` to `r early$Giant_after_5` people. The
+  five people with the strongest ties
+  (`r paste(names(sort(strength(g), decreasing = TRUE))[1:5], collapse = ", ")`)
+  are exactly the links between the local cell and the international group
+  with Al Qaeda and 11 September ties. Removing them cuts that whole group
+  (Atta, Binalshibh, Bahaji, Darkazanli, Alouny and others) off from the rest
+  at once.
+* The **adaptive** attacks beat their static versions. After each removal
+  the network rearranges, and the people who now hold it together are not
+  always the ones who did at the start.
+
+## What targeted removal does to the network
+
+The plots show the network before and after the adaptive betweenness attack,
+stopped at the point where the giant component has been halved. Colours mark
+the resulting connected components, and grey marks people left with no ties.
+
+```{r before-after, fig.width = 14, fig.height = 7}
+k_show  <- which(bet_ad < G0 / 2)[1] - 1   # removals needed to halve the giant component
+gone    <- attr(bet_ad, "removed")[1:k_show]
+g_after <- delete_vertices(g, gone)
+memb    <- components(g_after)$membership
+big     <- order(table(memb), decreasing = TRUE)
+comp_pal <- c("#E41A1C", "#377EB8", "#4DAF4A", "#984EA3", "#FF7F00", "#A65628",
+              "#F781BF", "#66C2A5", "#FFD92F", "#8DA0CB")
+col_after <- ifelse(match(memb, big) <= length(comp_pal) &
+                      table(memb)[memb] > 1,
+                    comp_pal[pmin(match(memb, big), length(comp_pal))], "grey85")
+
+par(mfrow = c(1, 2), mar = c(0, 0, 3, 0))
+V(g)$color <- ifelse(V(g)$name %in% gone, "black", "#E41A1C")
+V(g)$color[comp$csize[comp$membership] == 1] <- "grey85"
+plot(g, layout = coords, vertex.size = 4, vertex.label = NA,
+     edge.color = adjustcolor("grey50", 0.5),
+     main = "Before: black nodes are removed next")
+plot(g_after, layout = coords[!(V(g)$name %in% gone), ],
+     vertex.size = 4, vertex.label = NA, vertex.color = col_after,
+     edge.color = adjustcolor("grey50", 0.5),
+     main = sprintf("After removing %d people: giant component %d -> %d",
+                    k_show, G0, max(components(g_after)$csize)))
+```
+
+Removed: `r paste(gone, collapse = ", ")`.
+
+## Baselines from the network models
+
+The models lesson gives two reference networks. Its key result is that
+**preferential-attachment** networks are vulnerable to attacks but robust to
+failures, while **random** networks are less vulnerable to both. Comparing
+the Madrid network with both models of the **same size** shows which kind of
+network it behaves like.
+
+* **Random model:** `sample_gnm(n, m)`, with the same number of nodes and
+  edges as the Madrid network.
+* **Preferential attachment:** `sample_pa(n, m)`, where each new node adds
+  $m = \text{round}(\text{edges}/\text{nodes})$ links, giving a similar
+  density.
+
+Every model curve is averaged over 50 generated networks, and sizes are
+shown as a fraction of the initial giant component so the three networks
+are comparable.
+
+```{r models}
+n <- vcount(g); m_edges <- ecount(g)
+m_pa <- max(1, round(m_edges / n))
+
+model_curves <- function(gen, reps = 50) {
+  att <- fail <- matrix(NA, size + 1, reps)
+  for (r in 1:reps) {
+    h  <- gen()
+    g0 <- max(components(h)$csize)
+    att[, r]  <- percolate(h, size, d = degree(h)) / g0
+    fail[, r] <- percolate(h, size, d = runif(vcount(h))) / g0
+  }
+  list(attack = rowMeans(att), failure = rowMeans(fail))
+}
+
+set.seed(2)
+er <- model_curves(function() sample_gnm(n, m_edges))
+pa <- model_curves(function() sample_pa(n, m = m_pa, directed = FALSE))
+mad <- list(attack = deg / G0, failure = rand / G0)
+
+cat("Madrid:", n, "nodes,", m_edges, "edges | PA model:", n, "nodes, ~",
+    (n - 1) * m_pa, "edges (m =", m_pa, ")\n")
+```
+
+```{r models-plot, fig.height = 6}
+par(mfrow = c(1, 2), mar = c(4.5, 4.5, 3, 1))
+for (type in c("attack", "failure")) {
+  plot(0:size, mad[[type]], type = "l", lwd = 2, ylim = c(0, 1),
+       xlab = "Number of removed nodes", ylab = "Giant component (fraction)",
+       main = ifelse(type == "attack", "Attack (by degree)", "Failure (random)"))
+  lines(0:size, er[[type]], lwd = 2, col = "#377EB8")
+  lines(0:size, pa[[type]], lwd = 2, col = "#E41A1C")
+  abline(h = 0.5, lty = 3)
+  legend("bottomleft", c("Madrid", "Random (ER)", "Pref. attachment (BA)"),
+         col = c("black", "#377EB8", "#E41A1C"), lwd = 2, bty = "n", cex = 0.85)
+}
+```
+
+```{r models-table}
+R <- function(x) round(mean(x[-1]), 3)
+tibble(Network = c("Madrid", "Random (ER)", "Preferential attachment (BA)"),
+       R_attack  = c(R(mad$attack), R(er$attack), R(pa$attack)),
+       R_failure = c(R(mad$failure), R(er$failure), R(pa$failure))) %>%
+  mutate(Attack_vs_failure_gap = R_failure - R_attack) %>%
+  kable(caption = "Robustness R under attack and failure (lower = more damage)")
+```
+
+```{r degree-dist, fig.height = 4.5}
+par(mar = c(4.5, 4.5, 3, 1))
+dd <- degree(g_giant)
+hist(dd, breaks = 0:max(dd), col = "grey40", border = "white",
+     main = "Degree distribution of the giant component",
+     xlab = "Degree", ylab = "Number of people")
+```
+
+The degree distribution explains the attack curve. Most people have only a
+few ties, while a handful of hubs (Zougam, Chaoui, Barakat and others) have
+many. This **skewed, hub-dominated** structure is what makes
+preferential-attachment networks fragile under attack, and the Madrid network
+shares it.
+
+---
+
+# Conclusions
+
+**Cohesive groups (k-components).**
+
+* The network has a giant component of `r G0` people and
+  `r length(isolated)` isolated people. The giant component has
+  connectivity `r vertex_connectivity(g_giant)`: `r length(cut_nodes)`
+  articulation points can each split it on their own.
+* The cohesive-block hierarchy reveals a dense core. Its tightest groups are
+  **two 11-person cliques** (cohesion 10) and a 10-person block with
+  cohesion 8. One clique is the telephone-centre group that carried out the
+  attack; the other is the group with Al Qaeda and 11 September ties.
+* The groups overlap, as k-components may. **`r paste(core_people, collapse = " and ")`**
+  belong to every one of them, making them the junction of the cells.
+* The Spanish group around Jose Emilio Suarez is a separate, internally
+  cohesive block, hanging off the core through very few people.
+
+**Resilience (node removal).**
+
+* The network is **robust to random failures but fragile under targeted
+  attack**. Removing just `r fast$Removals_to_halve` people chosen by
+  `r tolower(fast$Strategy)` halves the giant component. Random removal
+  needs `r ifelse(is.na(rand_half), paste("more than", size), rand_half)`.
+* **Adaptive attacks**, which recompute centrality after every removal, are
+  more damaging than static ones. Every arrest changes who holds the
+  network together, so the next target should be chosen on the damaged
+  network.
+* Against the models: under random failure the Madrid network is about as
+  robust as both models ($R$ = `r R(mad$failure)` vs `r R(er$failure)` and
+  `r R(pa$failure)`). Under attack it is **even more fragile than the
+  preferential-attachment network** ($R$ = `r R(mad$attack)` vs
+  `r R(pa$attack)`), and far more fragile than the random network
+  (`r R(er$attack)`). Its hubs and cut-points hold together a few dense cells
+  that are otherwise only loosely linked.
+* The lesson's point applies directly: for a terrorist network this is
+  **good news for investigators**, because there is an effective strategy
+  for dismantling it. Removing the brokers who join the cells, especially
+  Jamal Zougam, Mohamed Chaoui and the bridge to the Spanish group
+  (Semaan Gaby Eid), breaks the network apart.
+
+```{r session-info, echo = FALSE}
+cat("Rendered with", R.version.string, "| igraph", as.character(packageVersion("igraph")), "\n")
+```
